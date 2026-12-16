@@ -2,7 +2,7 @@
 // @id              windows-animations
 // @name            Windows Animations
 // @description     Smooth minimize, restore, close, switch animations for windows.
-// @version         1.3.7
+// @version         1.3.8
 // @author          ReDrag
 // @github          https://github.com/redrag2105
 // @donateUrl       https://ko-fi.com/redrag2105
@@ -310,6 +310,7 @@ Special thanks to [@Abdullah Masood](https://github.com/Abdullah-Masood-05) for 
 #include <wrl/client.h>
 #include <math.h>
 #include <cstdint>
+#include <cstddef>
 #include <cstring>
 #include <atomic>
 #include <array>
@@ -357,6 +358,9 @@ using SetWindowPlacement_t = BOOL (WINAPI*)(HWND, const WINDOWPLACEMENT*);
 using CloseWindow_t = BOOL (WINAPI*)(HWND);
 using SetWindowPos_t = BOOL (WINAPI*)(HWND, HWND, int, int, int, int, UINT);
 using DestroyWindow_t = BOOL (WINAPI*)(HWND);
+using PostQuitMessage_t = void (WINAPI*)(int);
+using Shell_NotifyIconW_t = BOOL (WINAPI*)(DWORD, PNOTIFYICONDATAW);
+using Shell_NotifyIconA_t = BOOL (WINAPI*)(DWORD, PNOTIFYICONDATAA);
 using RaiseDesktop_t = void (__cdecl*)(void*, int);
 DefWindowProcW_t DefWindowProcW_Original;
 ShowWindow_t ShowWindow_Original;
@@ -365,6 +369,9 @@ SetWindowPlacement_t SetWindowPlacement_Original;
 CloseWindow_t CloseWindow_Original;
 SetWindowPos_t SetWindowPos_Original;
 DestroyWindow_t DestroyWindow_Original;
+PostQuitMessage_t PostQuitMessage_Original;
+Shell_NotifyIconW_t Shell_NotifyIconW_Original;
+Shell_NotifyIconA_t Shell_NotifyIconA_Original;
 RaiseDesktop_t RaiseDesktop_Original;
 
 enum class NativeMinimizeState : LONG {
@@ -2097,6 +2104,11 @@ static void SweepStaleData() {
         else ++it;
     }
 }
+static bool IsGpuiWindowClass(HWND hWnd) {
+    WCHAR cls[64]{};
+    return GetClassNameW(hWnd, cls, ARRAYSIZE(cls)) &&
+           _wcsicmp(cls, L"Zed::Window") == 0;
+}
 static bool RequiresScreenCapture(HWND hWnd) {
     const auto cls = GetClassNameStr(hWnd);
     return cls.find(L"CASCADIA") != std::wstring::npos ||
@@ -2104,7 +2116,8 @@ static bool RequiresScreenCapture(HWND hWnd) {
 }
 static bool ShouldUseBitBlt(HWND hWnd, bool isClosing) {
     return isClosing &&
-           (GetForegroundWindow() == hWnd || RequiresScreenCapture(hWnd));
+           (GetForegroundWindow() == hWnd || RequiresScreenCapture(hWnd) ||
+            IsGpuiWindowClass(hWnd));
 }
 static bool IsTransparentXamlExplorerHostIsland(HWND hWnd,
                                                 LONG_PTR exStyle) {
@@ -3397,6 +3410,426 @@ static bool ShouldTreatHideAsClose(HWND hWnd) {
     }
     return !ConsumeTransientTauriShowHideGuard(hWnd);
 }
+
+struct TrayIconKey {
+    HWND hWnd{};
+    UINT uID{};
+    bool hasGuid{};
+    GUID guid{};
+    bool operator==(const TrayIconKey& other) const {
+        if (hasGuid != other.hasGuid) return false;
+        if (hasGuid) return IsEqualGUID(guid, other.guid) != FALSE;
+        return hWnd == other.hWnd && uID == other.uID;
+    }
+};
+std::mutex g_TrayIconMutex;
+std::vector<TrayIconKey> g_ActiveTrayIcons;
+
+static constexpr PCWSTR kSharedTrayAppsName =
+    L"Local\\Windhawk.WindowsAnimations.TrayApps.v1";
+static constexpr DWORD kSharedTrayAppsMagic = 0x57415452u;
+static constexpr size_t kMaxSharedTrayApps = 64;
+struct SharedTrayAppSlot {
+    volatile LONG pid;
+    volatile LONG dirHash;
+};
+struct SharedTrayAppsState {
+    DWORD magic;
+    SharedTrayAppSlot slots[kMaxSharedTrayApps];
+};
+std::mutex g_SharedTrayAppsMutex;
+HANDLE g_hSharedTrayAppsMap = nullptr;
+SharedTrayAppsState* g_pSharedTrayApps = nullptr;
+
+static uint32_t GetAppInstallDirHash() {
+    static const uint32_t dirHash = []() -> uint32_t {
+        WCHAR exePath[MAX_PATH]{};
+        DWORD len = GetModuleFileNameW(nullptr, exePath, ARRAYSIZE(exePath));
+        if (!len || len >= ARRAYSIZE(exePath)) return 0;
+        WCHAR* lastSlash = wcsrchr(exePath, L'\\');
+        if (!lastSlash) return 0;
+        *lastSlash = L'\0';
+        for (WCHAR* p = exePath; *p; ++p) {
+            *p = static_cast<WCHAR>(towlower(*p));
+        }
+
+        WCHAR winDir[MAX_PATH]{};
+        UINT winLen = GetWindowsDirectoryW(winDir, ARRAYSIZE(winDir));
+        if (winLen && winLen < ARRAYSIZE(winDir)) {
+            for (WCHAR* p = winDir; *p; ++p) {
+                *p = static_cast<WCHAR>(towlower(*p));
+            }
+            if (_wcsnicmp(exePath, winDir, winLen) == 0 &&
+                (exePath[winLen] == L'\0' || exePath[winLen] == L'\\')) {
+                return 0;
+            }
+        }
+
+        uint32_t hash = 2166136261u;
+        for (const WCHAR* p = exePath; *p; ++p) {
+            hash ^= static_cast<uint32_t>(*p);
+            hash *= 16777619u;
+        }
+        return hash ? hash : 1u;
+    }();
+    return dirHash;
+}
+
+static bool IsProcessAliveForTray(DWORD pid) {
+    if (!pid) return false;
+    HANDLE hProc =
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) {
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    DWORD exitCode = 0;
+    const bool alive =
+        GetExitCodeProcess(hProc, &exitCode) && exitCode == STILL_ACTIVE;
+    CloseHandle(hProc);
+    return alive;
+}
+
+static SharedTrayAppsState* EnsureSharedTrayAppsMappedLocked() {
+    if (g_pSharedTrayApps &&
+        g_pSharedTrayApps->magic == kSharedTrayAppsMagic) {
+        return g_pSharedTrayApps;
+    }
+    if (g_pSharedTrayApps) {
+        UnmapViewOfFile(g_pSharedTrayApps);
+        g_pSharedTrayApps = nullptr;
+    }
+    if (g_hSharedTrayAppsMap) {
+        CloseHandle(g_hSharedTrayAppsMap);
+        g_hSharedTrayAppsMap = nullptr;
+    }
+    PSECURITY_DESCRIPTOR pSd = BuildSharedStateSd();
+    SECURITY_ATTRIBUTES sa{sizeof(sa), pSd, FALSE};
+    HANDLE hMap = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, pSd ? &sa : nullptr, PAGE_READWRITE, 0,
+        sizeof(SharedTrayAppsState), kSharedTrayAppsName);
+    if (pSd) LocalFree(pSd);
+    if (!hMap) {
+        hMap = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE,
+                                kSharedTrayAppsName);
+    }
+    if (!hMap) return nullptr;
+    auto* state = reinterpret_cast<SharedTrayAppsState*>(
+        MapViewOfFile(hMap, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0,
+                      sizeof(SharedTrayAppsState)));
+    if (!state) {
+        CloseHandle(hMap);
+        return nullptr;
+    }
+    if (state->magic != kSharedTrayAppsMagic) {
+        InterlockedCompareExchange(
+            reinterpret_cast<volatile LONG*>(&state->magic),
+            static_cast<LONG>(kSharedTrayAppsMagic), 0);
+    }
+    if (state->magic != kSharedTrayAppsMagic) {
+        UnmapViewOfFile(state);
+        CloseHandle(hMap);
+        return nullptr;
+    }
+    g_hSharedTrayAppsMap = hMap;
+    g_pSharedTrayApps = state;
+    return state;
+}
+
+static void CloseSharedTrayApps() {
+    std::lock_guard<std::mutex> lock(g_SharedTrayAppsMutex);
+    if (g_pSharedTrayApps) {
+        UnmapViewOfFile(g_pSharedTrayApps);
+        g_pSharedTrayApps = nullptr;
+    }
+    if (g_hSharedTrayAppsMap) {
+        CloseHandle(g_hSharedTrayAppsMap);
+        g_hSharedTrayAppsMap = nullptr;
+    }
+}
+
+static void PublishSharedTrayAppState(bool active) {
+    if (IsExplorerProcess()) return;
+    const uint32_t dirHash = GetAppInstallDirHash();
+    const LONG myPid = static_cast<LONG>(GetCurrentProcessId());
+    if (!dirHash || !myPid) return;
+
+    std::lock_guard<std::mutex> lock(g_SharedTrayAppsMutex);
+    SharedTrayAppsState* state = EnsureSharedTrayAppsMappedLocked();
+    if (!state) return;
+
+    if (!active) {
+        for (size_t i = 0; i < kMaxSharedTrayApps; ++i) {
+            if (state->slots[i].pid == myPid) {
+                InterlockedCompareExchange(&state->slots[i].pid, 0, myPid);
+            }
+        }
+        return;
+    }
+
+    size_t emptyIdx = kMaxSharedTrayApps;
+    for (size_t i = 0; i < kMaxSharedTrayApps; ++i) {
+        const LONG slotPid = state->slots[i].pid;
+        if (slotPid == myPid) {
+            InterlockedExchange(&state->slots[i].dirHash,
+                                static_cast<LONG>(dirHash));
+            return;
+        }
+        if (slotPid == 0 && emptyIdx == kMaxSharedTrayApps) {
+            emptyIdx = i;
+        }
+    }
+    if (emptyIdx == kMaxSharedTrayApps) {
+        for (size_t i = 0; i < kMaxSharedTrayApps; ++i) {
+            const LONG slotPid = state->slots[i].pid;
+            if (slotPid != 0 &&
+                !IsProcessAliveForTray(static_cast<DWORD>(slotPid))) {
+                if (InterlockedCompareExchange(&state->slots[i].pid, 0,
+                                               slotPid) == slotPid) {
+                    emptyIdx = i;
+                    break;
+                }
+            }
+        }
+    }
+    if (emptyIdx < kMaxSharedTrayApps) {
+        if (InterlockedCompareExchange(&state->slots[emptyIdx].pid, myPid, 0) ==
+            0) {
+            InterlockedExchange(&state->slots[emptyIdx].dirHash,
+                                static_cast<LONG>(dirHash));
+        }
+    }
+}
+
+static bool HasSharedTrayAppInSameDir() {
+    const uint32_t dirHash = GetAppInstallDirHash();
+    if (!dirHash) return false;
+    std::lock_guard<std::mutex> lock(g_SharedTrayAppsMutex);
+    SharedTrayAppsState* state = EnsureSharedTrayAppsMappedLocked();
+    if (!state) return false;
+
+    for (size_t i = 0; i < kMaxSharedTrayApps; ++i) {
+        const LONG slotPid = state->slots[i].pid;
+        if (!slotPid) continue;
+        if (static_cast<uint32_t>(state->slots[i].dirHash) != dirHash) {
+            continue;
+        }
+        if (IsProcessAliveForTray(static_cast<DWORD>(slotPid))) {
+            return true;
+        }
+        InterlockedCompareExchange(&state->slots[i].pid, 0, slotPid);
+    }
+    return false;
+}
+
+template <typename NotifyDataT>
+static void TrackTrayIconMessage(DWORD dwMessage, const NotifyDataT* lpData) {
+    if (!lpData) return;
+    constexpr DWORD kMinSize =
+        static_cast<DWORD>(offsetof(NotifyDataT, uFlags) + sizeof(UINT));
+    if (lpData->cbSize < kMinSize) return;
+    constexpr DWORD kGuidEnd =
+        static_cast<DWORD>(offsetof(NotifyDataT, guidItem) + sizeof(GUID));
+    const bool hasGuid =
+        (lpData->uFlags & NIF_GUID) != 0 && lpData->cbSize >= kGuidEnd;
+    TrayIconKey key{lpData->hWnd, lpData->uID, hasGuid,
+                    hasGuid ? lpData->guidItem : GUID{}};
+
+    bool activeNow = false;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_TrayIconMutex);
+        const bool wasEmpty = g_ActiveTrayIcons.empty();
+        if (dwMessage == NIM_DELETE) {
+            g_ActiveTrayIcons.erase(
+                std::remove(g_ActiveTrayIcons.begin(), g_ActiveTrayIcons.end(),
+                            key),
+                g_ActiveTrayIcons.end());
+        } else if (dwMessage == NIM_ADD || dwMessage == NIM_MODIFY) {
+            if (std::find(g_ActiveTrayIcons.begin(), g_ActiveTrayIcons.end(),
+                          key) == g_ActiveTrayIcons.end()) {
+                g_ActiveTrayIcons.push_back(key);
+            }
+        }
+        activeNow = !g_ActiveTrayIcons.empty();
+        changed = (wasEmpty != !activeNow);
+    }
+    if (changed) {
+        PublishSharedTrayAppState(activeNow);
+    }
+}
+
+static bool HasActiveTrayIcon() {
+    if (IsExplorerProcess()) return false;
+    bool localActive = false;
+    bool becameEmpty = false;
+    {
+        std::lock_guard<std::mutex> lock(g_TrayIconMutex);
+        const bool wasNonEmpty = !g_ActiveTrayIcons.empty();
+        g_ActiveTrayIcons.erase(
+            std::remove_if(g_ActiveTrayIcons.begin(), g_ActiveTrayIcons.end(),
+                           [](const TrayIconKey& key) {
+                               return !key.hasGuid && key.hWnd &&
+                                      !IsWindow(key.hWnd);
+                           }),
+            g_ActiveTrayIcons.end());
+        localActive = !g_ActiveTrayIcons.empty();
+        becameEmpty = wasNonEmpty && !localActive;
+    }
+    if (becameEmpty) {
+        PublishSharedTrayAppState(false);
+    }
+    return localActive || HasSharedTrayAppInSameDir();
+}
+
+static BOOL CALLBACK CollectHiddenTrayProbeWindowsProc(HWND hWnd,
+                                                       LPARAM lParam) {
+    auto* windows = reinterpret_cast<std::vector<HWND>*>(lParam);
+    if (windows->size() >= 16) return FALSE;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hWnd, &pid);
+    if (pid != GetCurrentProcessId() || IsWindowVisible(hWnd) ||
+        GetWindow(hWnd, GW_OWNER) != nullptr) {
+        return TRUE;
+    }
+    WCHAR cls[64]{};
+    if (GetClassNameW(hWnd, cls, ARRAYSIZE(cls))) {
+        if (_wcsicmp(cls, L"IME") == 0 ||
+            _wcsicmp(cls, L"MSCTFIME UI") == 0 ||
+            _wcsicmp(cls, L"GDI+ Hook Window Class") == 0 ||
+            _wcsicmp(cls, L"OleMainThreadWndClass") == 0) {
+            return TRUE;
+        }
+    }
+    windows->push_back(hWnd);
+    return TRUE;
+}
+
+static DWORD WINAPI ProbeExistingTrayIconThread(LPVOID) {
+    if (g_unloading.load(std::memory_order_relaxed) || IsExplorerProcess()) {
+        return 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_TrayIconMutex);
+        if (!g_ActiveTrayIcons.empty()) {
+            PublishSharedTrayAppState(true);
+            return 0;
+        }
+    }
+    std::vector<HWND> candidates;
+    EnumWindows(CollectHiddenTrayProbeWindowsProc,
+                reinterpret_cast<LPARAM>(&candidates));
+    static constexpr UINT kCommonTrayIds[] = {0, 1, 2, 3, 4, 5, 100, 1000};
+    for (HWND hWnd : candidates) {
+        if (g_unloading.load(std::memory_order_relaxed)) break;
+        if (!IsWindow(hWnd)) continue;
+        for (UINT uid : kCommonTrayIds) {
+            if (g_unloading.load(std::memory_order_relaxed)) break;
+            NOTIFYICONIDENTIFIER nii{};
+            nii.cbSize = sizeof(nii);
+            nii.hWnd = hWnd;
+            nii.uID = uid;
+            RECT rc{};
+            if (SUCCEEDED(Shell_NotifyIconGetRect(&nii, &rc))) {
+                {
+                    std::lock_guard<std::mutex> lock(g_TrayIconMutex);
+                    TrayIconKey key{hWnd, uid, false, {}};
+                    if (std::find(g_ActiveTrayIcons.begin(),
+                                  g_ActiveTrayIcons.end(),
+                                  key) == g_ActiveTrayIcons.end()) {
+                        g_ActiveTrayIcons.push_back(key);
+                    }
+                }
+                PublishSharedTrayAppState(true);
+                return 0;
+            }
+        }
+    }
+    return 0;
+}
+
+static bool ShouldSuppressTrayCloseAnimation() {
+    return !g_hideAsClose.load(std::memory_order_relaxed) &&
+           HasActiveTrayIcon();
+}
+
+struct PendingHideCloseSnapshot {
+    HBITMAP hBitmap{};
+    void* pBits{};
+    int w{};
+    int h{};
+    RECT rect{};
+    LONG_PTR originalExStyle{};
+    DWORD capturedTick{};
+};
+std::mutex g_PendingHideCloseMutex;
+std::unordered_map<HWND, PendingHideCloseSnapshot> g_PendingHideCloseSnapshots;
+static constexpr DWORD kPendingHideCloseMaxAgeMs = 2000;
+static constexpr size_t kPendingHideCloseMaxEntries = 3;
+
+static void ErasePendingHideCloseSnapshot(HWND hWnd) {
+    if (!hWnd) return;
+    HBITMAP bmp = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_PendingHideCloseMutex);
+        auto it = g_PendingHideCloseSnapshots.find(hWnd);
+        if (it != g_PendingHideCloseSnapshots.end()) {
+            bmp = it->second.hBitmap;
+            g_PendingHideCloseSnapshots.erase(it);
+        }
+    }
+    if (bmp) DeleteObject(bmp);
+}
+
+static void ClearAllPendingHideCloseSnapshots() {
+    std::vector<HBITMAP> bitmaps;
+    {
+        std::lock_guard<std::mutex> lock(g_PendingHideCloseMutex);
+        for (auto& kv : g_PendingHideCloseSnapshots) {
+            if (kv.second.hBitmap) bitmaps.push_back(kv.second.hBitmap);
+        }
+        g_PendingHideCloseSnapshots.clear();
+    }
+    for (HBITMAP bmp : bitmaps) DeleteObject(bmp);
+}
+
+static bool TakePendingHideCloseSnapshot(HWND hWnd,
+                                         PendingHideCloseSnapshot* out) {
+    if (!hWnd || !out) return false;
+    *out = {};
+    HBITMAP expiredBmp = nullptr;
+    bool found = false;
+    const DWORD now = GetTickCount();
+    {
+        std::lock_guard<std::mutex> lock(g_PendingHideCloseMutex);
+        auto it = g_PendingHideCloseSnapshots.find(hWnd);
+        if (it != g_PendingHideCloseSnapshots.end()) {
+            if (static_cast<DWORD>(now - it->second.capturedTick) <=
+                    kPendingHideCloseMaxAgeMs &&
+                it->second.hBitmap && it->second.pBits &&
+                it->second.w > 0 && it->second.h > 0) {
+                *out = it->second;
+                found = true;
+            } else {
+                expiredBmp = it->second.hBitmap;
+            }
+            g_PendingHideCloseSnapshots.erase(it);
+        }
+    }
+    if (expiredBmp) DeleteObject(expiredBmp);
+    return found;
+}
+
+static bool HasFreshPendingHideCloseSnapshot(HWND hWnd) {
+    if (!hWnd) return false;
+    const DWORD now = GetTickCount();
+    std::lock_guard<std::mutex> lock(g_PendingHideCloseMutex);
+    auto it = g_PendingHideCloseSnapshots.find(hWnd);
+    if (it == g_PendingHideCloseSnapshots.end()) return false;
+    return static_cast<DWORD>(now - it->second.capturedTick) <=
+           kPendingHideCloseMaxAgeMs;
+}
+
+static void MaybeCapturePendingHideCloseSnapshot(HWND hWnd);
 
 static ULONG_PTR ReadTrayHideCloakToken(HWND hWnd) {
     if (!hWnd) return 0;
@@ -10859,6 +11292,186 @@ static bool StartAnimationWorker(WindowAnimData* data) {
     return false;
 }
 
+static bool CopyCroppedSnapshotBits(void* dstBits, int w, int h, int offsetX,
+                                    int offsetY, const void* sourceBits,
+                                    int sourceWidth, int sourceHeight,
+                                    bool makeOpaque) {
+    auto* src = static_cast<const DWORD*>(sourceBits);
+    auto* dst = static_cast<DWORD*>(dstBits);
+    memset(dst, 0, static_cast<size_t>(w) * h * 4);
+    const int startY = std::max(0, -offsetY);
+    const int endY = std::min(h, sourceHeight - offsetY);
+    const int startX = std::max(0, -offsetX);
+    const int endX = std::min(w, sourceWidth - offsetX);
+    if (startY >= endY || startX >= endX) return false;
+    const int rowPixels = endX - startX;
+    const size_t rowBytes = static_cast<size_t>(rowPixels) * 4;
+    size_t zeroAlpha = 0;
+    for (int y = startY; y < endY; ++y) {
+        DWORD* dstRow = dst + static_cast<size_t>(y) * w + startX;
+        memcpy(dstRow,
+               src + static_cast<size_t>(y + offsetY) * sourceWidth + startX +
+                   offsetX,
+               rowBytes);
+        if (makeOpaque) {
+            for (int x = 0; x < rowPixels; ++x) dstRow[x] |= 0xFF000000u;
+        } else {
+            for (int x = 0; x < rowPixels; ++x) {
+                if ((dstRow[x] >> 24) == 0) {
+                    dstRow[x] = 0;
+                    ++zeroAlpha;
+                }
+            }
+        }
+    }
+    const size_t inBounds =
+        static_cast<size_t>(endY - startY) * static_cast<size_t>(rowPixels);
+    if (zeroAlpha * 2 > inBounds) {
+        for (int y = startY; y < endY; ++y) {
+            DWORD* dstRow = dst + static_cast<size_t>(y) * w + startX;
+            const DWORD* srcRow =
+                src + static_cast<size_t>(y + offsetY) * sourceWidth + startX +
+                offsetX;
+            for (int x = 0; x < rowPixels; ++x) {
+                if (dstRow[x] == 0) {
+                    dstRow[x] = 0xFF000000u | (srcRow[x] & 0x00FFFFFFu);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+static void MaybeCapturePendingHideCloseSnapshot(HWND hWnd) {
+    if (!g_closeAnimation.load(std::memory_order_relaxed) ||
+        g_hideAsClose.load(std::memory_order_relaxed)) {
+        return;
+    }
+    DWORD ownerPid = 0;
+    GetWindowThreadProcessId(hWnd, &ownerPid);
+    if (ownerPid != GetCurrentProcessId() || !IsAppMainWindow(hWnd) ||
+        CanAnimateCloseMessage(hWnd) || IsAnimating(hWnd) ||
+        GetPropW(hWnd, kPropCloseBypass) || GetPropW(hWnd, kPropClosed) ||
+        HasActiveTrayIcon() || ConsumeTransientTauriShowHideGuard(hWnd)) {
+        return;
+    }
+    RECT winRect{};
+    RECT rect{};
+    if (!GetAnimationWindowRects(hWnd, &winRect, &rect)) return;
+    const int w = rect.right - rect.left;
+    const int h = rect.bottom - rect.top;
+    const int offsetX = rect.left - winRect.left;
+    const int offsetY = rect.top - winRect.top;
+    const int rawW = winRect.right - winRect.left;
+    const int rawH = winRect.bottom - winRect.top;
+    if (w <= 0 || h <= 0 || rawW <= 0 || rawH <= 0) return;
+
+    HDC hScreenDC = GetDC(NULL);
+    if (!hScreenDC) return;
+    void* dstBits = nullptr;
+    HBITMAP dstBmp = CreateDib32(hScreenDC, w, h, &dstBits);
+    HDC tempDC = CreateCompatibleDC(hScreenDC);
+    void* tempBits = nullptr;
+    HBITMAP tempBmp = CreateDib32(hScreenDC, rawW, rawH, &tempBits);
+    if (!dstBmp || !dstBits || !tempDC || !tempBmp || !tempBits) {
+        if (tempBmp) DeleteObject(tempBmp);
+        if (tempDC) DeleteDC(tempDC);
+        if (dstBmp) DeleteObject(dstBmp);
+        ReleaseDC(NULL, hScreenDC);
+        return;
+    }
+
+    const LONG_PTR originalExStyle = GetWindowLongPtrW(hWnd, GWL_EXSTYLE);
+    const DWORD targetTid = GetWindowThreadProcessId(hWnd, nullptr);
+    const bool onTargetThread = targetTid && targetTid == GetCurrentThreadId();
+    const bool excelClose =
+        RequiresExcelScreenOnlyCloseCapture(hWnd, /*isClosing=*/true);
+    const bool screenOnly = excelClose || RequiresScreenCapture(hWnd);
+    const bool preferScreen = excelClose || ShouldUseBitBlt(hWnd, true);
+    HMONITOR hMon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+    HWND hTaskbar = FindTaskbarForMonitor(hMon);
+
+    HBITMAP oldBmp = (HBITMAP)SelectObject(tempDC, tempBmp);
+    bool capturedFromScreen = false;
+    bool screenAttempted = false;
+    BOOL captured = FALSE;
+    auto TryScreen = [&]() -> BOOL {
+        ScreenCaptureEligibility elig;
+        if (!CanCaptureWindowFromScreen(hWnd, rect, hTaskbar, &elig)) {
+            return FALSE;
+        }
+        BOOL ok = BitBlt(tempDC, 0, 0, rawW, rawH, hScreenDC, winRect.left,
+                         winRect.top, SRCCOPY);
+        if (!ok || !CanCaptureWindowFromScreen(hWnd, rect, hTaskbar, &elig)) {
+            return FALSE;
+        }
+        return TRUE;
+    };
+    if (preferScreen) {
+        screenAttempted = true;
+        captured = TryScreen();
+        capturedFromScreen = captured != FALSE;
+    }
+    if (!captured && onTargetThread && !screenOnly) {
+        GdiFlush();
+        memset(tempBits, 0, static_cast<size_t>(rawW) * rawH * sizeof(DWORD));
+        captured = PrintWindow(hWnd, tempDC, PW_RENDERFULLCONTENT);
+    }
+    if (!captured && !screenAttempted && IsWindowVisible(hWnd) &&
+        !IsIconic(hWnd)) {
+        captured = TryScreen();
+        capturedFromScreen = captured != FALSE;
+    }
+    bool ok = false;
+    if (captured) {
+        GdiFlush();
+        ok = CopyCroppedSnapshotBits(dstBits, w, h, offsetX, offsetY, tempBits,
+                                     rawW, rawH, capturedFromScreen);
+    }
+    SelectObject(tempDC, oldBmp);
+    DeleteObject(tempBmp);
+    DeleteDC(tempDC);
+    ReleaseDC(NULL, hScreenDC);
+
+    if (!ok) {
+        DeleteObject(dstBmp);
+        return;
+    }
+
+    std::vector<HBITMAP> evictedBitmaps;
+    const DWORD now = GetTickCount();
+    {
+        std::lock_guard<std::mutex> lock(g_PendingHideCloseMutex);
+        for (auto it = g_PendingHideCloseSnapshots.begin();
+             it != g_PendingHideCloseSnapshots.end();) {
+            if (it->first == hWnd ||
+                static_cast<DWORD>(now - it->second.capturedTick) >
+                    kPendingHideCloseMaxAgeMs) {
+                if (it->second.hBitmap) evictedBitmaps.push_back(it->second.hBitmap);
+                it = g_PendingHideCloseSnapshots.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        while (g_PendingHideCloseSnapshots.size() >= kPendingHideCloseMaxEntries) {
+            auto oldest = std::min_element(
+                g_PendingHideCloseSnapshots.begin(),
+                g_PendingHideCloseSnapshots.end(),
+                [](const auto& a, const auto& b) {
+                    return static_cast<LONG>(a.second.capturedTick -
+                                             b.second.capturedTick) < 0;
+                });
+            if (oldest->second.hBitmap) {
+                evictedBitmaps.push_back(oldest->second.hBitmap);
+            }
+            g_PendingHideCloseSnapshots.erase(oldest);
+        }
+        g_PendingHideCloseSnapshots[hWnd] = PendingHideCloseSnapshot{
+            dstBmp, dstBits, w, h, rect, originalExStyle, now};
+    }
+    for (HBITMAP bmp : evictedBitmaps) DeleteObject(bmp);
+}
+
 bool StartAnimation(HWND hWnd, BOOL rising, LONG_PTR originalExStyle, BOOL cloakHidden = FALSE,
                     BOOL isClosing = FALSE, UINT closeMsg = 0, HANDLE hWaitFinish = NULL,
                     BOOL deferredMinimize = FALSE, BOOL requestedUnhide = FALSE, HWND hNextApp = NULL,
@@ -10868,7 +11481,8 @@ bool StartAnimation(HWND hWnd, BOOL rising, LONG_PTR originalExStyle, BOOL cloak
                     uint64_t asyncRestoreReservation = 0,
                     BOOL* suppressNativeMinimizeOnFailure = nullptr,
                     BOOL restoreMaximizedHint = FALSE,
-                    ULONG_PTR suppliedSnapshotToken = 0) {
+                    ULONG_PTR suppliedSnapshotToken = 0,
+                    PendingHideCloseSnapshot* preCapturedClose = nullptr) {
     NativeMinimizeBarrierOwner nativeBarrierOwner(nativeMinimizeBarrier);
     if (suppliedSnapshotToken &&
         !IsLaunchAnimationCurrent(hWnd, suppliedSnapshotToken)) {
@@ -10885,7 +11499,14 @@ bool StartAnimation(HWND hWnd, BOOL rising, LONG_PTR originalExStyle, BOOL cloak
     }
     RECT winRect{};
     RECT rect{};
-    if (!GetAnimationWindowRects(hWnd, &winRect, &rect)) {
+    const bool hasPreCapturedClose =
+        isClosing && preCapturedClose && preCapturedClose->hBitmap &&
+        preCapturedClose->pBits && preCapturedClose->w > 0 &&
+        preCapturedClose->h > 0;
+    if (hasPreCapturedClose) {
+        rect = preCapturedClose->rect;
+        winRect = preCapturedClose->rect;
+    } else if (!GetAnimationWindowRects(hWnd, &winRect, &rect)) {
         FailAnimationStart(hWnd, rising, originalExStyle, cloakHidden);
         return false;
     }
@@ -11183,7 +11804,16 @@ bool StartAnimation(HWND hWnd, BOOL rising, LONG_PTR originalExStyle, BOOL cloak
         return false;
     }
     HDC hScreenDC = GetDC(NULL);
-    data->hBitmap = CreateDib32(hScreenDC, w, h, &data->pBits);
+    bool snapshotReady = false;
+    if (hasPreCapturedClose) {
+        data->hBitmap = preCapturedClose->hBitmap;
+        data->pBits = preCapturedClose->pBits;
+        preCapturedClose->hBitmap = nullptr;
+        preCapturedClose->pBits = nullptr;
+        snapshotReady = true;
+    } else {
+        data->hBitmap = CreateDib32(hScreenDC, w, h, &data->pBits);
+    }
     if (!data->hBitmap || !data->pBits) {
         Wh_Log(L"Snapshot DIB alloc failed hwnd=%p %dx%d", hWnd, w, h);
         ReleaseDC(NULL, hScreenDC);
@@ -11206,42 +11836,9 @@ bool StartAnimation(HWND hWnd, BOOL rising, LONG_PTR originalExStyle, BOOL cloak
         IsClassicShowDesktopOperation();
     auto CopySnapshot = [&](void* sourceBits, int sourceWidth,
                             int sourceHeight, bool makeOpaque) -> bool {
-        auto* src = (DWORD*)sourceBits;
-        auto* dst = (DWORD*)data->pBits;
-        memset(dst, 0, (size_t)w * h * 4);
-        const int startY = std::max(0, -offsetY);
-        const int endY = std::min(h, sourceHeight - offsetY);
-        const int startX = std::max(0, -offsetX);
-        const int endX = std::min(w, sourceWidth - offsetX);
-        if (startY >= endY || startX >= endX) return false;
-        const int rowPixels = endX - startX;
-        const size_t rowBytes = (size_t)rowPixels * 4;
-        size_t zeroAlpha = 0;
-        for (int y = startY; y < endY; ++y) {
-            DWORD* dstRow = dst + (size_t)y * w + startX;
-            memcpy(dstRow,
-                   src + (size_t)(y + offsetY) * sourceWidth + startX + offsetX,
-                   rowBytes);
-            if (makeOpaque) {
-                for (int x = 0; x < rowPixels; ++x) dstRow[x] |= 0xFF000000u;
-            } else {
-                for (int x = 0; x < rowPixels; ++x) {
-                    if ((dstRow[x] >> 24) == 0) { dstRow[x] = 0; ++zeroAlpha; }
-                }
-            }
-        }
-        const size_t inBounds = (size_t)(endY - startY) * (size_t)rowPixels;
-        if (zeroAlpha * 2 > inBounds) {
-            for (int y = startY; y < endY; ++y) {
-                DWORD* dstRow = dst + (size_t)y * w + startX;
-                const DWORD* srcRow =
-                    src + (size_t)(y + offsetY) * sourceWidth + startX + offsetX;
-                for (int x = 0; x < rowPixels; ++x) {
-                    if (dstRow[x] == 0) dstRow[x] = 0xFF000000u | (srcRow[x] & 0x00FFFFFFu);
-                }
-            }
-        }
-        return true;
+        return CopyCroppedSnapshotBits(data->pBits, w, h, offsetX, offsetY,
+                                       sourceBits, sourceWidth, sourceHeight,
+                                       makeOpaque);
     };
     auto CaptureNow = [&](bool allowScreenFallback) -> bool {
         HDC tempDC = CreateCompatibleDC(hScreenDC);
@@ -11444,8 +12041,7 @@ bool StartAnimation(HWND hWnd, BOOL rising, LONG_PTR originalExStyle, BOOL cloak
         }
         return captured != FALSE;
     };
-    bool snapshotReady = false;
-    if (suppliedSnapshotToken) {
+    if (!snapshotReady && suppliedSnapshotToken) {
         std::lock_guard<std::mutex> lock(g_StateMutex);
         auto snapshotIt = g_WndSnapshots.find(hWnd);
         if (snapshotIt != g_WndSnapshots.end() &&
@@ -11689,8 +12285,12 @@ static bool CanRunExcelCloseWithoutBlocking(HWND hWnd, UINT closeMsg,
     return search.found;
 }
 
-static bool RunCloseAnimation(HWND hWnd, UINT closeMsg) {
-    const LONG_PTR originalExStyle = GetWindowLongPtrW(hWnd, GWL_EXSTYLE);
+static bool RunCloseAnimation(
+    HWND hWnd, UINT closeMsg,
+    PendingHideCloseSnapshot* preCapturedClose = nullptr) {
+    const LONG_PTR originalExStyle =
+        preCapturedClose ? preCapturedClose->originalExStyle
+                         : GetWindowLongPtrW(hWnd, GWL_EXSTYLE);
     const bool excelClose =
         RequiresExcelScreenOnlyCloseCapture(hWnd, /*isClosing=*/true);
     bool excelFirstFrameOnly = false;
@@ -11725,7 +12325,8 @@ static bool RunCloseAnimation(HWND hWnd, UINT closeMsg) {
 
     const bool started =
         StartAnimation(hWnd, FALSE, originalExStyle, FALSE, TRUE, closeMsg,
-                       workerWait);
+                       workerWait, FALSE, FALSE, NULL, 0, -1, FALSE, nullptr, 0,
+                       nullptr, FALSE, 0, preCapturedClose);
     if (!started) {
         Wh_Log(L"Close animation did not start hwnd=%p msg=0x%04X", hWnd,
                closeMsg);
@@ -13467,6 +14068,7 @@ BOOL WINAPI ShowWindow_Hook(HWND hWnd, int cmd) {
     }
     if (!IsOurWindow(hWnd)) return lastError.Call(ShowWindow_Original, hWnd, cmd);
     if (IsShowCmdForWinEvent(cmd)) {
+        ErasePendingHideCloseSnapshot(hWnd);
         EnsureWinEventThreadStarted();
     }
     if (cmd == SW_HIDE) {
@@ -13476,6 +14078,7 @@ BOOL WINAPI ShowWindow_Hook(HWND hWnd, int cmd) {
                 return lastError.Call(ShowWindow_Original, hWnd, cmd);
             });
         }
+        MaybeCapturePendingHideCloseSnapshot(hWnd);
     }
     LONG_PTR originalStyle;
     ULONG_PTR launchSnapshotToken = 0;
@@ -13576,6 +14179,7 @@ BOOL WINAPI ShowWindowAsync_Hook(HWND hWnd, int cmd) {
     }
     if (!IsOurWindow(hWnd)) return lastError.Call(ShowWindowAsync_Original, hWnd, cmd);
     if (IsShowCmdForWinEvent(cmd)) {
+        ErasePendingHideCloseSnapshot(hWnd);
         EnsureWinEventThreadStarted();
     }
     if (cmd == SW_HIDE) {
@@ -13583,6 +14187,7 @@ BOOL WINAPI ShowWindowAsync_Hook(HWND hWnd, int cmd) {
         if (ShouldTreatHideAsClose(hWnd)) {
             if (RunCloseAnimation(hWnd, ANIM_DEFER_SW_HIDE)) return TRUE;
         }
+        MaybeCapturePendingHideCloseSnapshot(hWnd);
     }
     // ShowWindowAsync queues the show even on the owning UI thread. Don't
     // substitute ShowWindow for an immediate launch capture: that introduces
@@ -13602,6 +14207,7 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd, HWND insertAfter, int x, int y, int cx,
     if (!IsOurWindow(hWnd)) return lastError.Call(SetWindowPos_Original, hWnd, insertAfter, x, y, cx, cy, flags);
     PublishClassicShowDesktopOwnerProtocol(hWnd);
     if (flags & SWP_SHOWWINDOW) {
+        ErasePendingHideCloseSnapshot(hWnd);
         EnsureWinEventThreadStarted();
     }
     if ((flags & SWP_SHOWWINDOW) && !(flags & SWP_HIDEWINDOW) &&
@@ -13613,19 +14219,22 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd, HWND insertAfter, int x, int y, int cx,
                                              flags);
             });
     }
-    if ((flags & SWP_HIDEWINDOW) && !GetPropW(hWnd, kPropCloseBypass) && ShouldTreatHideAsClose(hWnd)) {
-        if (!(flags & SWP_ASYNCWINDOWPOS)) {
-            return RunCallerOwnedHideAnimation(hWnd, [&]() {
-                return lastError.Call(SetWindowPos_Original, hWnd, insertAfter, x, y, cx, cy,
-                                             flags);
-            });
+    if ((flags & SWP_HIDEWINDOW) && !GetPropW(hWnd, kPropCloseBypass)) {
+        if (ShouldTreatHideAsClose(hWnd)) {
+            if (!(flags & SWP_ASYNCWINDOWPOS)) {
+                return RunCallerOwnedHideAnimation(hWnd, [&]() {
+                    return lastError.Call(SetWindowPos_Original, hWnd, insertAfter, x, y, cx, cy,
+                                                 flags);
+                });
+            }
+            BOOL applied = lastError.Call(SetWindowPos_Original, hWnd, insertAfter, x, y, cx, cy, flags & ~SWP_HIDEWINDOW);
+            if (!applied) return FALSE;
+            
+            if (RunCloseAnimation(hWnd, ANIM_DEFER_SW_HIDE)) return TRUE;
+            
+            return lastError.Call(SetWindowPos_Original, hWnd, insertAfter, x, y, cx, cy, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
         }
-        BOOL applied = lastError.Call(SetWindowPos_Original, hWnd, insertAfter, x, y, cx, cy, flags & ~SWP_HIDEWINDOW);
-        if (!applied) return FALSE;
-        
-        if (RunCloseAnimation(hWnd, ANIM_DEFER_SW_HIDE)) return TRUE;
-        
-        return lastError.Call(SetWindowPos_Original, hWnd, insertAfter, x, y, cx, cy, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+        MaybeCapturePendingHideCloseSnapshot(hWnd);
     }
     if (flags & SWP_SHOWWINDOW) {
         LONG_PTR originalStyle;
@@ -13652,16 +14261,31 @@ BOOL WINAPI SetWindowPos_Hook(HWND hWnd, HWND insertAfter, int x, int y, int cx,
 }
 BOOL WINAPI DestroyWindow_Hook(HWND hWnd) {
     NativeApiLastErrorScope lastError;
+    PendingHideCloseSnapshot pendingSnapshot{};
+    const bool hasPendingSnapshot =
+        TakePendingHideCloseSnapshot(hWnd, &pendingSnapshot);
     bool animated = false;
     if (GetWindowThreadProcessId(hWnd, NULL) == GetCurrentThreadId() &&
         g_closeAnimation.load(std::memory_order_relaxed) &&
-        IsAppMainWindow(hWnd) &&
+        !ShouldSuppressTrayCloseAnimation() &&
         !IsAnimating(hWnd) &&
         !GetPropW(hWnd, kPropCloseBypass) &&
         !GetPropW(hWnd, kPropClosed)) {
-        SetPropW(hWnd, kPropCloseBypass, (HANDLE)1);
-        animated = RunCloseAnimation(hWnd, WM_DESTROY);
-        if (!animated) RemovePropW(hWnd, kPropCloseBypass);
+        const bool visibleMain = IsAppMainWindow(hWnd);
+        const bool hiddenPendingClose =
+            !visibleMain && hasPendingSnapshot && IsWindow(hWnd) &&
+            !IsIconic(hWnd) && GetAncestor(hWnd, GA_ROOT) == hWnd;
+        if (visibleMain || hiddenPendingClose) {
+            SetPropW(hWnd, kPropCloseBypass, (HANDLE)1);
+            animated = RunCloseAnimation(
+                hWnd, WM_DESTROY,
+                hiddenPendingClose ? &pendingSnapshot : nullptr);
+            if (!animated) RemovePropW(hWnd, kPropCloseBypass);
+        }
+    }
+    if (pendingSnapshot.hBitmap) {
+        DeleteObject(pendingSnapshot.hBitmap);
+        pendingSnapshot.hBitmap = nullptr;
     }
     BOOL result = lastError.Call(DestroyWindow_Original, hWnd);
     if (!result && animated && IsWindow(hWnd)) {
@@ -13673,6 +14297,84 @@ BOOL WINAPI DestroyWindow_Hook(HWND hWnd) {
             SetWindowCloak(hWnd, FALSE);
         }
         UpdateDwmTransitions(hWnd, TRUE);
+    }
+    return result;
+}
+struct QuitCloseCandidate {
+    HWND hWnd{};
+    bool usePendingSnapshot{};
+};
+static BOOL CALLBACK CollectQuitCloseWindowsProc(HWND hWnd, LPARAM lParam) {
+    auto* candidates = reinterpret_cast<std::vector<QuitCloseCandidate>*>(lParam);
+    if (IsAnimating(hWnd) || GetPropW(hWnd, kPropCloseBypass) ||
+        GetPropW(hWnd, kPropClosed)) {
+        return TRUE;
+    }
+    if (IsGpuiWindowClass(hWnd) && IsAppMainWindow(hWnd)) {
+        candidates->push_back(QuitCloseCandidate{hWnd, false});
+    } else if (!ShouldSuppressTrayCloseAnimation() &&
+               HasFreshPendingHideCloseSnapshot(hWnd) && IsWindow(hWnd) &&
+               !IsIconic(hWnd) && GetAncestor(hWnd, GA_ROOT) == hWnd) {
+        candidates->push_back(QuitCloseCandidate{hWnd, true});
+    }
+    return TRUE;
+}
+void WINAPI PostQuitMessage_Hook(int nExitCode) {
+    thread_local bool inPostQuitHook = false;
+    if (!inPostQuitHook && !g_unloading.load(std::memory_order_relaxed) &&
+        g_closeAnimation.load(std::memory_order_relaxed)) {
+        inPostQuitHook = true;
+        std::vector<QuitCloseCandidate> quitWindows;
+        EnumThreadWindows(GetCurrentThreadId(), CollectQuitCloseWindowsProc,
+                          reinterpret_cast<LPARAM>(&quitWindows));
+        for (const auto& candidate : quitWindows) {
+            HWND hWnd = candidate.hWnd;
+            if (!IsWindow(hWnd) || IsAnimating(hWnd) ||
+                GetPropW(hWnd, kPropCloseBypass) ||
+                GetPropW(hWnd, kPropClosed)) {
+                continue;
+            }
+            PendingHideCloseSnapshot pendingSnapshot{};
+            bool hasPending = false;
+            if (candidate.usePendingSnapshot) {
+                hasPending =
+                    TakePendingHideCloseSnapshot(hWnd, &pendingSnapshot);
+                if (!hasPending) continue;
+            } else if (!IsWindowVisible(hWnd)) {
+                continue;
+            }
+            SetPropW(hWnd, kPropCloseBypass, reinterpret_cast<HANDLE>(1));
+            SetPropW(hWnd, kPropClosed, reinterpret_cast<HANDLE>(1));
+            const bool animated = RunCloseAnimation(
+                hWnd, WM_DESTROY, hasPending ? &pendingSnapshot : nullptr);
+            if (!animated) {
+                RemovePropW(hWnd, kPropCloseBypass);
+                RemovePropW(hWnd, kPropClosed);
+            }
+            if (pendingSnapshot.hBitmap) {
+                DeleteObject(pendingSnapshot.hBitmap);
+                pendingSnapshot.hBitmap = nullptr;
+            }
+        }
+        inPostQuitHook = false;
+    }
+    PostQuitMessage_Original(nExitCode);
+}
+BOOL WINAPI Shell_NotifyIconW_Hook(DWORD dwMessage, PNOTIFYICONDATAW lpData) {
+    NativeApiLastErrorScope lastError;
+    const BOOL result =
+        lastError.Call(Shell_NotifyIconW_Original, dwMessage, lpData);
+    if (result || dwMessage == NIM_DELETE) {
+        TrackTrayIconMessage(dwMessage, lpData);
+    }
+    return result;
+}
+BOOL WINAPI Shell_NotifyIconA_Hook(DWORD dwMessage, PNOTIFYICONDATAA lpData) {
+    NativeApiLastErrorScope lastError;
+    const BOOL result =
+        lastError.Call(Shell_NotifyIconA_Original, dwMessage, lpData);
+    if (result || dwMessage == NIM_DELETE) {
+        TrackTrayIconMessage(dwMessage, lpData);
     }
     return result;
 }
@@ -13805,12 +14507,15 @@ LRESULT WINAPI DefWindowProcW_Hook(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
     if (msg == WM_DESTROY) {
         RemovePropW(hWnd, kPropCloseBypass);
         RemovePropW(hWnd, kPropClosed);
+        ErasePendingHideCloseSnapshot(hWnd);
         CleanupWindowData(hWnd);
     }
     const bool closeMessage = msg == WM_CLOSE || (msg == WM_SYSCOMMAND && (wParam & 0xFFF0) == SC_CLOSE);
     if (closeMessage && !IsAnimating(hWnd) && !GetPropW(hWnd, kPropCloseBypass) && !GetPropW(hWnd, kPropClosed) &&
         g_closeAnimation.load(std::memory_order_relaxed) &&
-        IsAppMainWindow(hWnd) && CanAnimateCloseMessage(hWnd)) {
+        !ShouldSuppressTrayCloseAnimation() &&
+        IsAppMainWindow(hWnd) &&
+        (CanAnimateCloseMessage(hWnd) || IsGpuiWindowClass(hWnd))) {
         SetPropW(hWnd, kPropClosed, (HANDLE)1);
         const UINT repost = msg == WM_CLOSE ? WM_CLOSE : WM_SYSCOMMAND;
         if (RunCloseAnimation(hWnd, repost)) return 0;
@@ -13960,19 +14665,24 @@ BOOL WINAPI SetWindowPlacement_Hook(HWND hWnd, const WINDOWPLACEMENT* placement)
             return result;
         }
     }
-    if (placement && placement->showCmd == SW_HIDE && !GetPropW(hWnd, kPropCloseBypass) &&
-        ShouldTreatHideAsClose(hWnd)) {
-        if (!(placement->flags & WPF_ASYNCWINDOWPLACEMENT)) {
-            return RunCallerOwnedHideAnimation(hWnd, [&]() {
-                return lastError.Call(SetWindowPlacement_Original, hWnd, placement);
-            });
+    if (placement && IsShowCmdForWinEvent(placement->showCmd)) {
+        ErasePendingHideCloseSnapshot(hWnd);
+    }
+    if (placement && placement->showCmd == SW_HIDE && !GetPropW(hWnd, kPropCloseBypass)) {
+        if (ShouldTreatHideAsClose(hWnd)) {
+            if (!(placement->flags & WPF_ASYNCWINDOWPLACEMENT)) {
+                return RunCallerOwnedHideAnimation(hWnd, [&]() {
+                    return lastError.Call(SetWindowPlacement_Original, hWnd, placement);
+                });
+            }
+            WINDOWPLACEMENT modified = *placement;
+            modified.showCmd = SW_SHOWNA;
+            BOOL applied = lastError.Call(SetWindowPlacement_Original, hWnd, &modified);
+            if (!applied) return FALSE;
+            if (RunCloseAnimation(hWnd, ANIM_DEFER_SW_HIDE)) return TRUE;
+            return lastError.Call(ShowWindow_Original, hWnd, SW_HIDE);
         }
-        WINDOWPLACEMENT modified = *placement;
-        modified.showCmd = SW_SHOWNA;
-        BOOL applied = lastError.Call(SetWindowPlacement_Original, hWnd, &modified);
-        if (!applied) return FALSE;
-        if (RunCloseAnimation(hWnd, ANIM_DEFER_SW_HIDE)) return TRUE;
-        return lastError.Call(ShowWindow_Original, hWnd, SW_HIDE);
+        MaybeCapturePendingHideCloseSnapshot(hWnd);
     }
     return lastError.Call(SetWindowPlacement_Original, hWnd, placement);
 }
@@ -14287,6 +14997,9 @@ BOOL Wh_ModInit() {
     WindhawkUtils::SetFunctionHook(CloseWindow, CloseWindow_Hook, &CloseWindow_Original);
     WindhawkUtils::SetFunctionHook(SetWindowPos, SetWindowPos_Hook, &SetWindowPos_Original);
     WindhawkUtils::SetFunctionHook(DestroyWindow, DestroyWindow_Hook, &DestroyWindow_Original);
+    WindhawkUtils::SetFunctionHook(PostQuitMessage, PostQuitMessage_Hook, &PostQuitMessage_Original);
+    WindhawkUtils::SetFunctionHook(Shell_NotifyIconW, Shell_NotifyIconW_Hook, &Shell_NotifyIconW_Original);
+    WindhawkUtils::SetFunctionHook(Shell_NotifyIconA, Shell_NotifyIconA_Hook, &Shell_NotifyIconA_Original);
     if (auto setter = reinterpret_cast<SetWindowCompositionAttribute_t>(
             GetProcAddress(GetModuleHandleW(L"user32.dll"),
                            "SetWindowCompositionAttribute"))) {
@@ -14317,6 +15030,9 @@ void Wh_ModAfterInit() {
     }
     if (!explorerProcess && IsExplorerProcess()) {
         StartWorkerThread(ShellOwnershipProbeThread, nullptr);
+    }
+    if (!IsExplorerProcess() && GetModuleHandleW(L"shell32.dll") != nullptr) {
+        StartWorkerThread(ProbeExistingTrayIconThread, nullptr);
     }
 }
 void Wh_ModSettingsChanged() { 
@@ -14489,6 +15205,13 @@ void Wh_ModUninit() {
     {
         std::lock_guard<std::mutex> lock(g_AccentPolicyMutex);
         g_TranslucentWindowsAccentPolicies.clear();
+    }
+    ClearAllPendingHideCloseSnapshots();
+    PublishSharedTrayAppState(false);
+    CloseSharedTrayApps();
+    {
+        std::lock_guard<std::mutex> lock(g_TrayIconMutex);
+        g_ActiveTrayIcons.clear();
     }
     CloseSharedEffectShuffleState();
     CloseSharedState();
