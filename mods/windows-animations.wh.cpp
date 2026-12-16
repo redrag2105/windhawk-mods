@@ -2,7 +2,7 @@
 // @id              windows-animations
 // @name            Windows Animations
 // @description     Smooth minimize, restore, close, switch animations for windows.
-// @version         1.3.7
+// @version         1.3.8
 // @author          ReDrag
 // @github          https://github.com/redrag2105
 // @donateUrl       https://ko-fi.com/redrag2105
@@ -357,6 +357,7 @@ using SetWindowPlacement_t = BOOL (WINAPI*)(HWND, const WINDOWPLACEMENT*);
 using CloseWindow_t = BOOL (WINAPI*)(HWND);
 using SetWindowPos_t = BOOL (WINAPI*)(HWND, HWND, int, int, int, int, UINT);
 using DestroyWindow_t = BOOL (WINAPI*)(HWND);
+using PostQuitMessage_t = void (WINAPI*)(int);
 using RaiseDesktop_t = void (__cdecl*)(void*, int);
 DefWindowProcW_t DefWindowProcW_Original;
 ShowWindow_t ShowWindow_Original;
@@ -365,6 +366,7 @@ SetWindowPlacement_t SetWindowPlacement_Original;
 CloseWindow_t CloseWindow_Original;
 SetWindowPos_t SetWindowPos_Original;
 DestroyWindow_t DestroyWindow_Original;
+PostQuitMessage_t PostQuitMessage_Original;
 RaiseDesktop_t RaiseDesktop_Original;
 
 enum class NativeMinimizeState : LONG {
@@ -2097,6 +2099,11 @@ static void SweepStaleData() {
         else ++it;
     }
 }
+static bool IsGpuiWindowClass(HWND hWnd) {
+    WCHAR cls[64]{};
+    return GetClassNameW(hWnd, cls, ARRAYSIZE(cls)) &&
+           _wcsicmp(cls, L"Zed::Window") == 0;
+}
 static bool RequiresScreenCapture(HWND hWnd) {
     const auto cls = GetClassNameStr(hWnd);
     return cls.find(L"CASCADIA") != std::wstring::npos ||
@@ -2104,7 +2111,8 @@ static bool RequiresScreenCapture(HWND hWnd) {
 }
 static bool ShouldUseBitBlt(HWND hWnd, bool isClosing) {
     return isClosing &&
-           (GetForegroundWindow() == hWnd || RequiresScreenCapture(hWnd));
+           (GetForegroundWindow() == hWnd || RequiresScreenCapture(hWnd) ||
+            IsGpuiWindowClass(hWnd));
 }
 static bool IsTransparentXamlExplorerHostIsland(HWND hWnd,
                                                 LONG_PTR exStyle) {
@@ -13676,6 +13684,40 @@ BOOL WINAPI DestroyWindow_Hook(HWND hWnd) {
     }
     return result;
 }
+static BOOL CALLBACK CollectGpuiQuitWindowsProc(HWND hWnd, LPARAM lParam) {
+    auto* windows = reinterpret_cast<std::vector<HWND>*>(lParam);
+    if (IsGpuiWindowClass(hWnd) && IsAppMainWindow(hWnd) &&
+        !IsAnimating(hWnd) && !GetPropW(hWnd, kPropCloseBypass) &&
+        !GetPropW(hWnd, kPropClosed)) {
+        windows->push_back(hWnd);
+    }
+    return TRUE;
+}
+void WINAPI PostQuitMessage_Hook(int nExitCode) {
+    thread_local bool inPostQuitHook = false;
+    if (!inPostQuitHook && !g_unloading.load(std::memory_order_relaxed) &&
+        g_closeAnimation.load(std::memory_order_relaxed)) {
+        inPostQuitHook = true;
+        std::vector<HWND> quitWindows;
+        EnumThreadWindows(GetCurrentThreadId(), CollectGpuiQuitWindowsProc,
+                          reinterpret_cast<LPARAM>(&quitWindows));
+        for (HWND hWnd : quitWindows) {
+            if (!IsWindow(hWnd) || !IsWindowVisible(hWnd) ||
+                IsAnimating(hWnd) || GetPropW(hWnd, kPropCloseBypass) ||
+                GetPropW(hWnd, kPropClosed)) {
+                continue;
+            }
+            SetPropW(hWnd, kPropCloseBypass, reinterpret_cast<HANDLE>(1));
+            SetPropW(hWnd, kPropClosed, reinterpret_cast<HANDLE>(1));
+            if (!RunCloseAnimation(hWnd, WM_DESTROY)) {
+                RemovePropW(hWnd, kPropCloseBypass);
+                RemovePropW(hWnd, kPropClosed);
+            }
+        }
+        inPostQuitHook = false;
+    }
+    PostQuitMessage_Original(nExitCode);
+}
 static void HandleSwsOwnerRestore(HWND hWnd, WPARAM wParam, LPARAM lParam) {
     const DWORD token = static_cast<DWORD>(wParam);
     const HWND endpoint = reinterpret_cast<HWND>(lParam);
@@ -13810,7 +13852,8 @@ LRESULT WINAPI DefWindowProcW_Hook(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lP
     const bool closeMessage = msg == WM_CLOSE || (msg == WM_SYSCOMMAND && (wParam & 0xFFF0) == SC_CLOSE);
     if (closeMessage && !IsAnimating(hWnd) && !GetPropW(hWnd, kPropCloseBypass) && !GetPropW(hWnd, kPropClosed) &&
         g_closeAnimation.load(std::memory_order_relaxed) &&
-        IsAppMainWindow(hWnd) && CanAnimateCloseMessage(hWnd)) {
+        IsAppMainWindow(hWnd) &&
+        (CanAnimateCloseMessage(hWnd) || IsGpuiWindowClass(hWnd))) {
         SetPropW(hWnd, kPropClosed, (HANDLE)1);
         const UINT repost = msg == WM_CLOSE ? WM_CLOSE : WM_SYSCOMMAND;
         if (RunCloseAnimation(hWnd, repost)) return 0;
@@ -14287,6 +14330,7 @@ BOOL Wh_ModInit() {
     WindhawkUtils::SetFunctionHook(CloseWindow, CloseWindow_Hook, &CloseWindow_Original);
     WindhawkUtils::SetFunctionHook(SetWindowPos, SetWindowPos_Hook, &SetWindowPos_Original);
     WindhawkUtils::SetFunctionHook(DestroyWindow, DestroyWindow_Hook, &DestroyWindow_Original);
+    WindhawkUtils::SetFunctionHook(PostQuitMessage, PostQuitMessage_Hook, &PostQuitMessage_Original);
     if (auto setter = reinterpret_cast<SetWindowCompositionAttribute_t>(
             GetProcAddress(GetModuleHandleW(L"user32.dll"),
                            "SetWindowCompositionAttribute"))) {
